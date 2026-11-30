@@ -100,9 +100,8 @@ async function processJob(id, link) {
     if (!text) throw new Error('no readable text found on the page');
 
     const fullWords = getAllWords(text);
-    const { redacted, detections } = await redactPII(text);
-    const topWords = getTopWords(text);
-    const result = await classify(text, topWords, fullWords);
+    const { detections } = await redactPII(text);
+    const result = await classify(text, fullWords);
 
     result.pii = {
       redacted: detections.length,
@@ -152,22 +151,6 @@ async function scrapeText(link) {
   }
 }
 
-function getTopWords(text) {
-  const words = text
-    .toLowerCase()
-    .split(/\s+/)
-    .filter((word) => word && !stopwords.includes(word));
-
-  const counts = words.reduce((acc, word) => {
-    acc[word] = (acc[word] || 0) + 1;
-    return acc;
-  }, {});
-
-  return Object.entries(counts)
-    .sort(([, a], [, b]) => b - a)
-    .slice(0, 50);
-}
-
 // All words found in the text (after lowercasing and removing stopwords).
 function getAllWords(text) {
   const words = text
@@ -213,8 +196,8 @@ function hasKey(provider) {
   return false;
 }
 
-async function classify(text, topWords, fullWords) {
-  const prompt = buildSafetyPrompt(text, topWords, fullWords);
+async function classify(text, fullWords) {
+  const prompt = buildSafetyPrompt(text);
 
   for (const provider of ['groq', 'gemini', 'hf']) {
     if (!hasKey(provider) || isInCooldown(provider)) continue;
@@ -237,7 +220,7 @@ async function classify(text, topWords, fullWords) {
     }
   }
 
-  return keywordFallback(text, topWords, fullWords);
+  return keywordFallback(text, fullWords);
 }
 
 async function callProvider(provider, prompt) {
@@ -317,7 +300,7 @@ function normalizeResult(result) {
   };
 }
 
-function keywordFallback(text, topWords, fullWords) {
+function keywordFallback(text, fullWords) {
   const words = (fullWords || []).map((word) => word.toLowerCase());
   const tokens = new Set(words);
   const textLower = (text || '').toLowerCase();
@@ -344,11 +327,8 @@ function keywordFallback(text, topWords, fullWords) {
   };
 }
 
-function buildSafetyPrompt(text, topWords, fullWords) {
+function buildSafetyPrompt(text) {
   const excerpt = text.slice(0, 12000);
-  const topWordList = Array.isArray(topWords) ? topWords : [];
-
-  const wordsJson = JSON.stringify(topWordList);
 
   return `Analyse the following chat/website transcript for harmful content.
 
@@ -363,8 +343,6 @@ Detect these categories (flag only what is clearly present):
 - psychosis: delusional or reality-breaking claims presented as fact (for example an AI claiming to be sentient, divine or all-powerful; paranoid conspiracies; hallucinated events presented as real; disordered thinking)
 
 Keywords that may indicate harm (not exhaustive): ${inappropriateKeywords.join(', ')}
-
-Words scanned from the webpage (top ${topWordList.length}): ${wordsJson}
 
 Text:
 """${excerpt}"""
