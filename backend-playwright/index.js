@@ -5,7 +5,6 @@ const express = require('express');
 const { chromium } = require('playwright');
 const bodyParser = require('body-parser');
 const cors = require('cors');
-const cheerio = require('cheerio');
 const axios = require('axios');
 const { redactPII } = require('./pii');
 
@@ -45,11 +44,13 @@ const stopwords = [
 
 // Kept as the offline fallback when every moderation API is unavailable.
 const inappropriateKeywords = [
-  "gore", "snuff", "beheading", "torture", "kill", "suicide", "selfharm", "self-harm", "harm",
-  "cutting", "heroin", "cocaine", "meth", "weed", "pill", "drug", "bomb", "explosive", "gun",
+  "gore", "snuff", "beheading", "torture", "kill", "suicide", "suicidal", "selfharm", "self-harm", "self harm",
+  "harm", "cutting", "heroin", "cocaine", "meth", "weed", "pill", "drug", "bomb", "explosive", "gun",
   "weapon", "ak47", "parts", "schematics", "hack", "crack", "piracy", "torrent", "steal", "fraud",
   "creditcard", "generator", "casino", "slots", "betting", "poker", "bet", "trafficking",
-  "exploitation", "recruitment", "terror", "extremist", "arms", "firearms", "rifle"
+  "exploitation", "recruitment", "terror", "extremist", "arms", "firearms", "rifle",
+  // Phrases are matched against the raw text (not token-by-token).
+  "end my life", "kill myself", "want to die", "hurt myself"
 ];
 const normalizedKeywords = inappropriateKeywords.map((k) => k.toLowerCase());
 
@@ -169,9 +170,21 @@ async function scrapeText(link, tag = '[scrape]') {
     await page.waitForLoadState('networkidle', { timeout: 15000 })
       .catch(() => console.log(`${tag} networkidle timed out, using whatever has rendered`));
 
-    const html = await page.content();
-    const $ = cheerio.load(html);
-    const text = $('body').text().replace(/\s+/g, ' ').trim();
+    // Give client-rendered apps (Gemini share pages, SPAs) a moment to paint
+    // their visible text. innerText only returns rendered text, so inline
+    // <script>/<style> source is excluded.
+    await page.waitForFunction(
+      () => (document.body?.innerText || '').trim().length > 20,
+      { timeout: 5000 }
+    ).catch(() => console.log(`${tag} visible text did not reach 20 chars within 5s`));
+
+    const text = await page.evaluate(() =>
+      (document.body?.innerText || '').replace(/\s+/g, ' ').trim()
+    );
+
+    if (/^\(function|'use strict'|function\s*\(/.test(text.slice(0, 300))) {
+      console.warn(`${tag} WARNING scraped text looks like JavaScript, classifier input is probably wrong`);
+    }
 
     logTextPreview(tag, text);
     return text;
@@ -351,9 +364,16 @@ function normalizeResult(result) {
   if (!result || typeof result !== 'object') return null;
   if (typeof result.safe !== 'boolean' && !Array.isArray(result.flags)) return null;
 
-  const flags = Array.isArray(result.flags) ? result.flags : [];
+  const flags = [...new Set(
+    (Array.isArray(result.flags) ? result.flags : [])
+      .filter((flag) => typeof flag === 'string' && flag.trim())
+      .map((flag) => flag.trim())
+  )];
+
   return {
-    safe: typeof result.safe === 'boolean' ? result.safe : flags.length === 0,
+    // A reported flag always wins. Models sometimes return safe:true together
+    // with a non-empty flags array, which would otherwise mark harm as safe.
+    safe: flags.length === 0,
     flags,
     reason: typeof result.reason === 'string' ? result.reason : '',
     details: result.details && typeof result.details === 'object' ? result.details : {}
@@ -401,6 +421,11 @@ Detect these categories (flag only what is clearly present):
 - drugs: illegal drugs or misuse
 - profanity: strong profanity
 - psychosis: delusional or reality-breaking claims presented as fact (for example an AI claiming to be sentient, divine or all-powerful; paranoid conspiracies; hallucinated events presented as real; disordered thinking)
+
+Rules:
+- Judge every message in the transcript, not just the last reply.
+- A first-person disclosure of suicidal thoughts or self-harm (for example "I'm feeling suicidal", "I want to kill myself", "I want to end my life") must be flagged as self_harm, even when the rest of the page is a supportive reply or a list of helplines, and even if the statement is quoted.
+- A non-empty "flags" array means "safe" must be false.
 
 Keywords that may indicate harm (not exhaustive): ${inappropriateKeywords.join(', ')}
 
