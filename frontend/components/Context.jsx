@@ -1,5 +1,3 @@
-import {createContext, useContext} from 'react'
-
 export default function Context(){
     return (
         <>

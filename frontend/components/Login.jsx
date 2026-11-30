@@ -1,34 +1,47 @@
-import React from "react";
-import axios from "axios";
-import { useState } from "react";
+function Login() {
+    function handleLogin(e) {
+        e.preventDefault()
 
-function Login(){
-    
-    
-
-    function handleLogin(e){
-        e.preventDefault()  
-        let form = e.target
-        let luname=form.uname.value
-        let lpassword=form.password.value
-        console.log(luname)
-
-        
-
-
+        const form = e.target
+        console.log(form.uname.value)
     }
-    
-    return (
-        <>
 
-            <form method="post" onSubmit={handleLogin} className="text-center">
-                <label className="m-4">Email</label> : <input type="text" name="uname" required className="border-2 border-b-gray-950 rounded-xl m-4"/><br />
-                <label>Password</label> : <input type="password" name="password" className="border-2 border-b-gray-950 rounded-xl" required /><br /><br />
-                <input type="submit" value="Login" className="border-2 p-2 rounded-xl bg-gray-900 text-gray-100   border-2  p-3 rounded-2xl bg-mist-700 text-amber-50 hover:bg-gray-950"/>
+    return (
+        <main className="flex w-full flex-1 flex-col items-center justify-center px-4 py-8">
+            <form onSubmit={handleLogin} className="flex w-full max-w-md flex-col gap-4">
+                <div className="flex flex-col gap-1">
+                    <label htmlFor="uname" className="text-sm text-blue-300">Email</label>
+                    <input
+                        id="uname"
+                        name="uname"
+                        type="email"
+                        autoComplete="email"
+                        required
+                        className="w-full rounded-xl border border-gray-700 bg-gray-900 p-3 text-base text-white focus:border-blue-500 focus:outline-none"
+                    />
+                </div>
+
+                <div className="flex flex-col gap-1">
+                    <label htmlFor="password" className="text-sm text-blue-300">Password</label>
+                    <input
+                        id="password"
+                        name="password"
+                        type="password"
+                        autoComplete="current-password"
+                        required
+                        className="w-full rounded-xl border border-gray-700 bg-gray-900 p-3 text-base text-white focus:border-blue-500 focus:outline-none"
+                    />
+                </div>
+
+                <button
+                    type="submit"
+                    className="h-12 w-full rounded-2xl bg-gray-900 text-amber-50 transition-colors hover:bg-gray-950"
+                >
+                    Login
+                </button>
             </form>
-        </>
+        </main>
     )
 }
-
 
 export default Login
