@@ -22,6 +22,19 @@ const jobs = new Map();
 const SCRAPE_LOG_CHARS = Number(process.env.SCRAPE_LOG_CHARS ?? 1500);
 const LOG_CHUNK_CHARS = 500;
 
+// Chat share pages (Gemini, ChatGPT, Claude) are client-rendered SPAs. They
+// first paint a header/footer "shell" and only then hydrate the conversation,
+// so we wait for real content instead of scraping the shell.
+const SCRAPE_TARGET_CHARS = Number(process.env.SCRAPE_TARGET_CHARS ?? 600);
+const SCRAPE_MAX_WAIT_MS = Number(process.env.SCRAPE_MAX_WAIT_MS ?? 60000);
+const SCRAPE_GENERIC_WAIT_MS = Number(process.env.SCRAPE_GENERIC_WAIT_MS ?? 20000);
+const CHAT_SHARE_HOSTS = [
+  /(^|\.)gemini\.google\.com$/,
+  /(^|\.)chatgpt\.com$/,
+  /(^|\.)chat\.openai\.com$/,
+  /(^|\.)claude\.ai$/
+];
+
 const stopwords = [
   "a","an","the","and","or","but","if","then","else","when","while","for","to","of","in","on","at",
   "by","with","about","against","between","into","through","during","before","after","above","below",
@@ -146,41 +159,183 @@ async function processJob(id, link) {
 // Scraping
 // ---------------------------------------------------------------------------
 
+function isChatShareUrl(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return CHAT_SHARE_HOSTS.some((pattern) => pattern.test(host));
+  } catch {
+    return false;
+  }
+}
+
+function isNavigationError(err) {
+  return /Execution context was destroyed|Execution context is not available|frame was detached|navigat|Target closed/i.test(
+    String(err?.message || '')
+  );
+}
+
+// page.evaluate throws when the page navigates mid-read. Chat share pages
+// re-render to the same URL shortly after load, so this race is normal: retry
+// instead of failing the whole job.
+async function safeEvaluate(page, fn, tag, retries = 6, delayMs = 300) {
+  for (let attempt = 1; attempt <= retries; attempt += 1) {
+    try {
+      return await page.evaluate(fn);
+    } catch (err) {
+      if (!isNavigationError(err) || attempt === retries) throw err;
+      console.log(`${tag} evaluate retry ${attempt} (${String(err.message).split('\n')[0]})`);
+      await page.waitForTimeout(delayMs);
+    }
+  }
+  return null;
+}
+
+// Wait until the main frame has stopped navigating for a moment, so the first
+// read does not land in the middle of a client-side redirect/re-render.
+async function waitForNavigationIdle(page, tag, idleMs = 1000, maxMs = 10000) {
+  let lastNavigationAt = Date.now();
+  const onNavigated = (frame) => {
+    if (frame === page.mainFrame()) lastNavigationAt = Date.now();
+  };
+
+  page.on('framenavigated', onNavigated);
+  const startedAt = Date.now();
+
+  try {
+    while (Date.now() - startedAt < maxMs) {
+      if (Date.now() - lastNavigationAt >= idleMs) return true;
+      await page.waitForTimeout(250);
+    }
+    console.log(`${tag} page kept navigating for ${maxMs}ms, reading anyway`);
+    return false;
+  } finally {
+    page.off('framenavigated', onNavigated);
+  }
+}
+
+// Poll the visible text until it looks like real content and stops growing.
+// For chat shares "real content" means >= SCRAPE_TARGET_CHARS or a conversation
+// node: the shell alone is only ~420-460 chars and must not be accepted.
+async function waitForRenderedText(page, tag, requireContent) {
+  const budgetMs = requireContent ? SCRAPE_MAX_WAIT_MS : SCRAPE_GENERIC_WAIT_MS;
+  const target = requireContent ? SCRAPE_TARGET_CHARS : 20;
+  const startedAt = Date.now();
+  const deadline = startedAt + budgetMs;
+
+  let lastLength = -1;
+  let stableTicks = 0;
+  let lastLoggedAt = 0;
+  let length = 0;
+  let conversationNodes = 0;
+
+  while (Date.now() < deadline) {
+    let sample;
+    try {
+      sample = await safeEvaluate(page, () => {
+        const text = document.body ? document.body.innerText.trim() : '';
+        return {
+          length: text.length,
+          conversationNodes: document.querySelectorAll(
+            'share-turn-viewer, response-container, user-query, [data-message-author-role]'
+          ).length
+        };
+      }, tag);
+    } catch (err) {
+      console.log(`${tag} could not read page text: ${String(err.message).split('\n')[0]}`);
+      break;
+    }
+
+    if (sample) {
+      length = sample.length;
+      conversationNodes = sample.conversationNodes;
+
+      if (length === lastLength) stableTicks += 1;
+      else stableTicks = 0;
+      lastLength = length;
+
+      const hasContent = length >= target || conversationNodes > 0;
+      if (hasContent && stableTicks >= 1) {
+        console.log(`${tag} content ready: ${length} chars, conversationNodes=${conversationNodes}, ${Math.round((Date.now() - startedAt) / 1000)}s`);
+        return { length, conversationNodes };
+      }
+    }
+
+    if (Date.now() - lastLoggedAt > 10000) {
+      console.log(`${tag} waiting for content: ${length} chars, conversationNodes=${conversationNodes}, ${Math.round((Date.now() - startedAt) / 1000)}s`);
+      lastLoggedAt = Date.now();
+    }
+
+    await page.waitForTimeout(700);
+  }
+
+  console.log(`${tag} content wait ended: ${length} chars, conversationNodes=${conversationNodes}, ${Math.round((Date.now() - startedAt) / 1000)}s`);
+  return { length, conversationNodes };
+}
+
 async function scrapeText(link, tag = '[scrape]') {
   let browser;
 
   try {
     browser = await chromium.launch({
       headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu']
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--disable-extensions',
+        '--disable-background-networking',
+        '--mute-audio'
+      ]
     });
 
-    const page = await browser.newPage();
-    page.setDefaultTimeout(15000);
-    page.setDefaultNavigationTimeout(45000);
+    const context = await browser.newContext({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      viewport: { width: 1280, height: 800 },
+      locale: 'en-US'
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(30000);
+    page.setDefaultNavigationTimeout(75000);
 
-    await page.goto(link, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    await page.waitForSelector('body', { timeout: 15000 });
+    // The classifier only needs text, so skip images/media/fonts. Saves a lot
+    // of CPU and memory on slow instances.
+    await page.route('**/*', (route) => {
+      const type = route.request().resourceType();
+      if (type === 'image' || type === 'media' || type === 'font') return route.abort();
+      return route.continue();
+    });
+
+    try {
+      await page.goto(link, { waitUntil: 'domcontentloaded', timeout: 75000 });
+    } catch (err) {
+      if (!isNavigationError(err)) throw err;
+      console.log(`${tag} goto interrupted by navigation, continuing`);
+    }
 
     const finalUrl = page.url();
     const title = await page.title().catch(() => '');
-    console.log(`${tag} navigated finalUrl=${finalUrl} title=${JSON.stringify(title)}`);
+    const chatShare = isChatShareUrl(finalUrl);
+    console.log(`${tag} navigated finalUrl=${finalUrl} title=${JSON.stringify(title)} chatShare=${chatShare}`);
 
-    // Best-effort: never fail the job just because the network never settles.
-    await page.waitForLoadState('networkidle', { timeout: 15000 })
-      .catch(() => console.log(`${tag} networkidle timed out, using whatever has rendered`));
+    await waitForNavigationIdle(page, tag);
+    await waitForRenderedText(page, tag, chatShare);
 
-    // Give client-rendered apps (Gemini share pages, SPAs) a moment to paint
-    // their visible text. innerText only returns rendered text, so inline
-    // <script>/<style> source is excluded.
-    await page.waitForFunction(
-      () => (document.body?.innerText || '').trim().length > 20,
-      { timeout: 5000 }
-    ).catch(() => console.log(`${tag} visible text did not reach 20 chars within 5s`));
+    const snapshot = await safeEvaluate(page, () => ({
+      text: (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim(),
+      conversationNodes: document.querySelectorAll(
+        'share-turn-viewer, response-container, user-query, [data-message-author-role]'
+      ).length
+    }), tag, 10);
 
-    const text = await page.evaluate(() =>
-      (document.body?.innerText || '').replace(/\s+/g, ' ').trim()
-    );
+    if (!snapshot) throw new Error('could not read the page text (it kept navigating)');
+
+    const text = snapshot.text;
+
+    // Never hand a header/footer shell to the classifier: it would look safe.
+    if (chatShare && text.length < SCRAPE_TARGET_CHARS && snapshot.conversationNodes === 0) {
+      throw new Error(`the chat page did not finish rendering (only ${text.length} chars loaded). Please try again.`);
+    }
 
     if (/^\(function|'use strict'|function\s*\(/.test(text.slice(0, 300))) {
       console.warn(`${tag} WARNING scraped text looks like JavaScript, classifier input is probably wrong`);
