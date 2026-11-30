@@ -18,6 +18,11 @@ const PORT = process.env.PORT || 4000;
 const JOB_TTL_MS = 60 * 60 * 1000; // forget finished jobs after an hour
 const jobs = new Map();
 
+// How many characters of the scraped page text to dump into the server logs.
+// Set SCRAPE_LOG_CHARS=0 to silence the preview.
+const SCRAPE_LOG_CHARS = Number(process.env.SCRAPE_LOG_CHARS ?? 1500);
+const LOG_CHUNK_CHARS = 500;
+
 const stopwords = [
   "a","an","the","and","or","but","if","then","else","when","while","for","to","of","in","on","at",
   "by","with","about","against","between","into","through","during","before","after","above","below",
@@ -94,24 +99,40 @@ setInterval(() => {
 
 async function processJob(id, link) {
   const job = jobs.get(id) || { createdAt: Date.now() };
+  const tag = `[job ${id}]`;
+  const startedAt = Date.now();
 
   try {
-    const text = await scrapeText(link);
+    console.log(`${tag} start link=${link}`);
+
+    const text = await scrapeText(link, tag);
     if (!text) throw new Error('no readable text found on the page');
 
+    console.log(`${tag} scraped chars=${text.length} whitespaceTokens=${text.split(/\s+/).length}`);
+
     const fullWords = getAllWords(text);
+    console.log(`${tag} usable words=${fullWords.length}`);
+
     const { detections } = await redactPII(text);
-    const result = await classify(text, fullWords);
+    console.log(`${tag} pii detections=${detections.length} types=${[...new Set(detections.map((d) => d.type))].join(', ') || 'none'}`);
+
+    const result = await classify(text, fullWords, tag);
 
     result.pii = {
       redacted: detections.length,
       types: [...new Set(detections.map((d) => d.type))]
     };
 
+    console.log(
+      `${tag} done safe=${result.safe} flags=${(result.flags || []).join(', ') || 'none'} ` +
+      `reason=${JSON.stringify(result.reason || '')} elapsed=${Date.now() - startedAt}ms`
+    );
+
     job.status = 'done';
     job.result = result;
   } catch (err) {
-    console.error('job failed', id, err.message);
+    console.error(`${tag} failed: ${err.message}`);
+    console.error(`${tag} stack: ${err.stack}`);
     jobs.set(id, {
       ...job,
       status: 'error',
@@ -124,7 +145,7 @@ async function processJob(id, link) {
 // Scraping
 // ---------------------------------------------------------------------------
 
-async function scrapeText(link) {
+async function scrapeText(link, tag = '[scrape]') {
   let browser;
 
   try {
@@ -140,14 +161,35 @@ async function scrapeText(link) {
     await page.goto(link, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.waitForSelector('body', { timeout: 15000 });
 
+    const finalUrl = page.url();
+    const title = await page.title().catch(() => '');
+    console.log(`${tag} navigated finalUrl=${finalUrl} title=${JSON.stringify(title)}`);
+
     // Best-effort: never fail the job just because the network never settles.
-    await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
+    await page.waitForLoadState('networkidle', { timeout: 15000 })
+      .catch(() => console.log(`${tag} networkidle timed out, using whatever has rendered`));
 
     const html = await page.content();
     const $ = cheerio.load(html);
-    return $('body').text().replace(/\s+/g, ' ').trim();
+    const text = $('body').text().replace(/\s+/g, ' ').trim();
+
+    logTextPreview(tag, text);
+    return text;
   } finally {
     if (browser) await browser.close().catch(() => {});
+  }
+}
+
+// Dumps the start of the scraped text in small chunks so it stays readable in
+// the Render log viewer. This is the content the classifier actually sees.
+function logTextPreview(tag, text) {
+  if (!SCRAPE_LOG_CHARS || !text) return;
+
+  const preview = text.slice(0, SCRAPE_LOG_CHARS);
+  console.log(`${tag} scraped preview (${preview.length}/${text.length} chars):`);
+
+  for (let i = 0; i < preview.length; i += LOG_CHUNK_CHARS) {
+    console.log(`${tag} text[${i}]: ${preview.slice(i, i + LOG_CHUNK_CHARS)}`);
   }
 }
 
@@ -196,16 +238,33 @@ function hasKey(provider) {
   return false;
 }
 
-async function classify(text, fullWords) {
+async function classify(text, fullWords, tag = '[classify]') {
   const prompt = buildSafetyPrompt(text);
+  console.log(`${tag} prompt chars=${prompt.length}`);
 
   for (const provider of ['groq', 'gemini', 'hf']) {
-    if (!hasKey(provider) || isInCooldown(provider)) continue;
+    if (!hasKey(provider)) {
+      console.log(`${tag} provider=${provider} skipped (no API key)`);
+      continue;
+    }
+    if (isInCooldown(provider)) {
+      const state = providerState[provider];
+      const remaining = Math.ceil((state.cooldownMs - (Date.now() - state.last429)) / 1000);
+      console.log(`${tag} provider=${provider} skipped (cooldown ${remaining}s left)`);
+      continue;
+    }
 
     try {
       const result = await callProvider(provider, prompt);
       const normalized = normalizeResult(result);
-      if (normalized) return normalized;
+      if (normalized) {
+        console.log(
+          `${tag} provider=${provider} accepted safe=${normalized.safe} ` +
+          `flags=${(normalized.flags || []).join(', ') || 'none'} reason=${JSON.stringify(normalized.reason || '')}`
+        );
+        return normalized;
+      }
+      console.log(`${tag} provider=${provider} returned unusable result: ${JSON.stringify(result).slice(0, 300)}`);
     } catch (err) {
       const status = err.response?.status || err.message;
       // Mark cooldown on 429 (rate limit), 402 (billing/quota exhausted), and on permanent config errors (401, 403, 404, ENOTFOUND)
@@ -216,10 +275,11 @@ async function classify(text, fullWords) {
       } else if (err.code === 'ENOTFOUND' || err.message?.includes('ENOTFOUND')) {
         markCooldown(provider, COOLDOWN_MS[404]);
       }
-      console.warn(`provider ${provider} failed:`, status, err.response?.data || '');
+      console.warn(`${tag} provider=${provider} failed:`, status, err.response?.data || err.message || '');
     }
   }
 
+  console.log(`${tag} all providers unavailable, using offline keyword fallback`);
   return keywordFallback(text, fullWords);
 }
 
@@ -357,6 +417,9 @@ Respond with JSON only, no markdown:
 }
 
 app.listen(PORT, '0.0.0.0', () => {
+  const configured = ['groq', 'gemini', 'hf'].filter(hasKey);
   console.log(`Server is running on port ${PORT}`);
+  console.log(`Moderation providers with keys: ${configured.join(', ') || 'none (keyword fallback only)'}`);
+  console.log(`Scraped-text log preview: ${SCRAPE_LOG_CHARS} chars (SCRAPE_LOG_CHARS)`);
 });
 
